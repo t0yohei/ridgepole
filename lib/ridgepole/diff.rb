@@ -665,6 +665,7 @@ module Ridgepole
       attrs1 = attrs1.merge(options: attrs1.fetch(:options, {}).dup)
       attrs2 = attrs2.merge(options: attrs2.fetch(:options, {}).dup)
       normalize_default_proc_options!(attrs1[:options], attrs2[:options])
+      normalize_generated_expression_options!(attrs1, attrs2)
 
       if @options[:skip_column_comment_change]
         attrs1.fetch(:options).delete(:comment)
@@ -680,6 +681,185 @@ module Ridgepole
       end
 
       attrs1 == attrs2
+    end
+
+    def normalize_generated_expression_options!(attrs1, attrs2)
+      return unless Ridgepole::ConnectionAdapters.mysql?
+      return unless attrs1[:type] == :virtual && attrs2[:type] == :virtual
+      return unless attrs1[:options].key?(:as) && attrs2[:options].key?(:as)
+
+      attrs1[:options][:as] = normalize_generated_expression(attrs1[:options][:as])
+      attrs2[:options][:as] = normalize_generated_expression(attrs2[:options][:as])
+    end
+
+    def normalize_generated_expression(expression)
+      expression = normalize_expression_tokens(expression.to_s)
+      function_name, arguments = parse_function_call(expression)
+      return expression unless function_name
+
+      normalized_arguments = split_top_level_arguments(arguments).map do |argument|
+        normalize_generated_expression(unwrap_redundant_parentheses(argument))
+      end
+
+      "#{function_name}(#{normalized_arguments.join(',')})"
+    end
+
+    def normalize_expression_tokens(expression)
+      quote = nil
+      escaped = false
+      normalized = +''
+
+      expression.each_char do |char|
+        if quote
+          normalized << char
+          escaped = !escaped && char == '\\' && quote != '`'
+          if !escaped && char == quote
+            quote = nil
+          end
+          next
+        end
+
+        case char
+        when "'", '"', '`'
+          quote = char
+          normalized << char
+        when /\s/
+          next
+        else
+          normalized << char.downcase
+        end
+      end
+
+      normalized
+    end
+
+    def parse_function_call(expression)
+      opening_index = expression.index('(')
+      return unless opening_index
+      return unless expression.end_with?(')')
+      return unless balanced_parentheses?(expression[opening_index..])
+
+      function_name = expression[0...opening_index]
+      arguments = expression[(opening_index + 1)...-1]
+      return if function_name.empty? || function_name.match?(/[^a-z0-9_]/)
+
+      [function_name, arguments]
+    end
+
+    def split_top_level_arguments(arguments)
+      args = []
+      current = +''
+      depth = 0
+      quote = nil
+      escaped = false
+
+      arguments.each_char do |char|
+        if quote
+          current << char
+          escaped = !escaped && char == '\\' && quote != '`'
+          if !escaped && char == quote
+            quote = nil
+          end
+          next
+        end
+
+        case char
+        when "'", '"', '`'
+          quote = char
+          current << char
+        when '('
+          depth += 1
+          current << char
+        when ')'
+          depth -= 1
+          current << char
+        when ','
+          if depth.zero?
+            args << current
+            current = +''
+          else
+            current << char
+          end
+        else
+          current << char
+        end
+      end
+
+      args << current
+      args
+    end
+
+    def unwrap_redundant_parentheses(expression)
+      expression = expression.to_s
+
+      loop do
+        break unless expression.start_with?('(') && expression.end_with?(')')
+
+        inner = expression[1...-1]
+        break unless balanced_parentheses?(expression)
+        break if top_level_comma?(inner)
+
+        expression = inner
+      end
+
+      expression
+    end
+
+    def balanced_parentheses?(expression)
+      depth = 0
+      quote = nil
+      escaped = false
+
+      expression.each_char do |char|
+        if quote
+          escaped = !escaped && char == '\\' && quote != '`'
+          if !escaped && char == quote
+            quote = nil
+          end
+          next
+        end
+
+        case char
+        when "'", '"', '`'
+          quote = char
+        when '('
+          depth += 1
+        when ')'
+          depth -= 1
+          return false if depth.negative?
+        end
+      end
+
+      depth.zero? && quote.nil?
+    end
+
+    def top_level_comma?(expression)
+      depth = 0
+      quote = nil
+      escaped = false
+
+      expression.each_char do |char|
+        if quote
+          escaped = !escaped && char == '\\' && quote != '`'
+          if !escaped && char == quote
+            quote = nil
+          end
+          next
+        end
+
+        case char
+        when "'", '"', '`'
+          quote = char
+        when '('
+          depth += 1
+        when ')'
+          depth -= 1
+        when ','
+          return true if depth.zero?
+        end
+      end
+
+      false
     end
 
     def comment_only_change?(attrs1, attrs2)

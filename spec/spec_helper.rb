@@ -56,6 +56,8 @@ RSpec.configure do |config|
       skip unless condition(:postgresql)
     end
 
+    next if example.metadata[:unit]
+
     restore_database
   end
 end
