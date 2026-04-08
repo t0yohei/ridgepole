@@ -183,4 +183,87 @@ describe 'Ridgepole::Client.diff' do
       FileUtils.remove_entry_secure(tmpdir)
     end
   end
+
+  context 'when comparing generated column expressions' do
+    let(:base_dsl) do
+      <<-RUBY
+        create_table "generated_column_repros", force: :cascade do |t|
+          t.virtual "active_unique_key", type: :integer, as: "if((`deleted_at` is null),1,NULL)", stored: true
+          t.datetime "deleted_at"
+        end
+      RUBY
+    end
+
+    subject { Ridgepole::Client }
+
+    before do
+      allow(Ridgepole::ConnectionAdapters).to receive(:mysql?).and_return(true)
+    end
+
+    it 'ignores MySQL expression normalization for IS NULL' do
+      expected_dsl = <<-RUBY
+        create_table "generated_column_repros", force: :cascade do |t|
+          t.datetime "deleted_at"
+          t.virtual "active_unique_key", type: :integer, as: "if(`deleted_at` IS NULL,1,NULL)", stored: true
+        end
+      RUBY
+
+      delta = subject.diff(base_dsl, expected_dsl)
+      expect(delta.differ?).to be_falsey
+      expect(delta.script).to eq ''
+    end
+
+    it 'ignores MySQL expression normalization while preserving quoted string literals' do
+      actual_dsl = <<-RUBY
+        create_table "generated_column_repros", force: :cascade do |t|
+          t.virtual "active_unique_key", type: :string, as: "if((`deleted_at` is not null),'KEEP','DROP')", stored: true
+          t.datetime "deleted_at"
+        end
+      RUBY
+
+      expected_dsl = <<-RUBY
+        create_table "generated_column_repros", force: :cascade do |t|
+          t.datetime "deleted_at"
+          t.virtual "active_unique_key", type: :string, as: "if(`deleted_at` IS NOT NULL,'KEEP','DROP')", stored: true
+        end
+      RUBY
+
+      delta = subject.diff(actual_dsl, expected_dsl)
+      expect(delta.differ?).to be_falsey
+      expect(delta.script).to eq ''
+    end
+
+    it 'ignores MySQL charset introducers added to quoted string literals' do
+      actual_dsl = <<-RUBY
+        create_table "generated_column_repros", force: :cascade do |t|
+          t.virtual "active_unique_key", type: :string, as: "if((`deleted_at` is not null),_utf8mb4'KEEP',_utf8mb4'DROP')", stored: true
+          t.datetime "deleted_at"
+        end
+      RUBY
+
+      expected_dsl = <<-RUBY
+        create_table "generated_column_repros", force: :cascade do |t|
+          t.datetime "deleted_at"
+          t.virtual "active_unique_key", type: :string, as: "if(`deleted_at` IS NOT NULL,'KEEP','DROP')", stored: true
+        end
+      RUBY
+
+      delta = subject.diff(actual_dsl, expected_dsl)
+      expect(delta.differ?).to be_falsey
+      expect(delta.script).to eq ''
+    end
+
+    it 'still reports a diff when the generated expression changes semantically' do
+      expected_dsl = <<-RUBY
+        create_table "generated_column_repros", force: :cascade do |t|
+          t.datetime "deleted_at"
+          t.virtual "active_unique_key", type: :integer, as: "if(`deleted_at` IS NOT NULL,1,NULL)", stored: true
+        end
+      RUBY
+
+      delta = subject.diff(base_dsl, expected_dsl)
+      expect(delta.differ?).to be_truthy
+      expect(delta.script).to include('change_column("generated_column_repros", "active_unique_key", :virtual')
+    end
+  end
 end
